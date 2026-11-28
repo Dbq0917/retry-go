@@ -3,6 +3,7 @@ package retry
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -24,11 +25,14 @@ func TestNewFixedTokenBucketThrottleValidationAndDefaults(t *testing.T) {
 		assert.Equal(t, int64(defaultThrottleCost), m.config.ThrottleCost)
 		assert.Equal(t, int64(defaultThrottleCost), m.config.SuccessReleaseCost)
 		assert.Equal(t, int64(defaultFirstSuccessReleaseCost), m.config.FirstSuccessReleaseCost)
+		assert.Equal(t, defaultRefillInterval, m.config.RefillInterval)
+		assert.Equal(t, int64(defaultThrottleCost), m.config.RefillAmount)
 	})
 
 	t.Run("SuccessReleaseCost defaults to ThrottleCost", func(t *testing.T) {
 		m := NewFixedTokenBucketThrottle(FixedTokenBucketThrottleConfig{ThrottleCost: 7})
 		assert.Equal(t, int64(7), m.config.SuccessReleaseCost)
+		assert.Equal(t, int64(7), m.config.RefillAmount)
 	})
 
 	t.Run("explicit values are kept", func(t *testing.T) {
@@ -37,9 +41,17 @@ func TestNewFixedTokenBucketThrottleValidationAndDefaults(t *testing.T) {
 			ThrottleCost:            3,
 			SuccessReleaseCost:      2,
 			FirstSuccessReleaseCost: 4,
+			RefillInterval:          time.Minute,
+			RefillAmount:            2,
 		}
 		m := NewFixedTokenBucketThrottle(cfg)
 		assert.Equal(t, cfg, m.config)
+	})
+
+	t.Run("negative RefillInterval disables refill", func(t *testing.T) {
+		m := NewFixedTokenBucketThrottle(FixedTokenBucketThrottleConfig{RefillInterval: -time.Second})
+		assert.Equal(t, -time.Second, m.config.RefillInterval)
+		assert.Equal(t, -time.Second, m.pool.refillInterval)
 	})
 
 	t.Run("negative costs get defaults", func(t *testing.T) {
@@ -48,10 +60,12 @@ func TestNewFixedTokenBucketThrottleValidationAndDefaults(t *testing.T) {
 			ThrottleCost:            -1,
 			SuccessReleaseCost:      -1,
 			FirstSuccessReleaseCost: -1,
+			RefillAmount:            -1,
 		})
 		assert.Equal(t, int64(defaultThrottleCost), m.config.ThrottleCost)
 		assert.Equal(t, int64(defaultThrottleCost), m.config.SuccessReleaseCost)
 		assert.Equal(t, int64(defaultFirstSuccessReleaseCost), m.config.FirstSuccessReleaseCost)
+		assert.Equal(t, int64(defaultThrottleCost), m.config.RefillAmount)
 	})
 
 	t.Run("negative MaxCapacity stays unlimited", func(t *testing.T) {
@@ -106,6 +120,44 @@ func TestFixedTokenBucketThrottleManagerBehavior(t *testing.T) {
 			m.OnSuccess(i)
 		}
 		assert.Equal(t, int64(-1), m.pool.available)
+	})
+
+	t.Run("bucket refills over time", func(t *testing.T) {
+		now := time.Now()
+		m := NewFixedTokenBucketThrottle(FixedTokenBucketThrottleConfig{
+			MaxCapacity:    10,
+			ThrottleCost:   5,
+			RefillInterval: time.Minute,
+		})
+		m.pool.now = func() time.Time { return now }
+		m.pool.lastRefill = now
+
+		assert.True(t, m.AllowRetry(0, errBoom))
+		assert.True(t, m.AllowRetry(1, errBoom))
+		assert.False(t, m.AllowRetry(2, errBoom), "bucket is drained")
+
+		now = now.Add(time.Minute)
+		assert.True(t, m.AllowRetry(2, errBoom), "one interval refills one retry's worth of tokens")
+		assert.False(t, m.AllowRetry(3, errBoom), "refill does not release the burst all at once")
+
+		now = now.Add(time.Hour)
+		m.OnSuccess(0)
+		assert.Equal(t, int64(10), m.pool.available, "refill is capped at max capacity")
+	})
+
+	t.Run("negative RefillInterval keeps the bucket drained", func(t *testing.T) {
+		now := time.Now()
+		m := NewFixedTokenBucketThrottle(FixedTokenBucketThrottleConfig{
+			MaxCapacity:    5,
+			ThrottleCost:   5,
+			RefillInterval: -time.Second,
+		})
+		m.pool.now = func() time.Time { return now }
+		m.pool.lastRefill = now
+
+		assert.True(t, m.AllowRetry(0, errBoom))
+		now = now.Add(time.Hour)
+		assert.False(t, m.AllowRetry(1, errBoom))
 	})
 }
 
@@ -280,6 +332,31 @@ func TestWithThrottleOption(t *testing.T) {
 		err := newRetrier(nil).Do(alwaysFail(&calls))
 		assert.Error(t, err)
 		assert.Equal(t, 10, calls)
+	})
+
+	t.Run("drained bucket retries again after refill without a restart", func(t *testing.T) {
+		m := NewFixedTokenBucketThrottle(FixedTokenBucketThrottleConfig{
+			MaxCapacity:    5,
+			ThrottleCost:   5,
+			RefillInterval: time.Minute,
+		})
+		now := time.Now()
+		m.pool.now = func() time.Time { return now }
+		m.pool.lastRefill = now
+		retrier := newRetrier(m)
+
+		calls := 0
+		assert.ErrorIs(t, retrier.Do(alwaysFail(&calls)), ErrThrottled)
+		assert.Equal(t, 2, calls)
+
+		calls = 0
+		assert.ErrorIs(t, retrier.Do(alwaysFail(&calls)), ErrThrottled)
+		assert.Equal(t, 1, calls, "drained bucket fail-fasts")
+
+		now = now.Add(time.Minute)
+		calls = 0
+		assert.ErrorIs(t, retrier.Do(alwaysFail(&calls)), ErrThrottled)
+		assert.Equal(t, 2, calls, "refilled bucket allows a retry again")
 	})
 
 	t.Run("works with RetrierWithData", func(t *testing.T) {

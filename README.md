@@ -335,10 +335,19 @@ type FixedTokenBucketThrottleConfig struct {
     // FirstSuccessReleaseCost is returned to the bucket on a first-attempt
     // success (default 1).
     FirstSuccessReleaseCost    int64
+    // RefillInterval is how often the bucket regains RefillAmount tokens
+    // (default 1s), so a bucket drained by an outage recovers without a
+    // restart. While the downstream is down the refill only lets an
+    // occasional probe retry through; the burst is still throttled.
+    // A negative value disables time-based refill.
+    RefillInterval    time.Duration
+    // RefillAmount is how many tokens each RefillInterval returns
+    // (default ThrottleCost).
+    RefillAmount    int64
 }
 ```
 
-FixedTokenBucketThrottleConfig configures a FixedTokenBucketThrottleManager. Zero and negative costs are replaced by defaults.
+FixedTokenBucketThrottleConfig configures a FixedTokenBucketThrottleManager. Zero and negative costs are replaced by defaults; a negative RefillInterval disables time-based refill.
 
 ### type FixedTokenBucketThrottleManager
 
@@ -348,7 +357,7 @@ type FixedTokenBucketThrottleManager struct {
 }
 ```
 
-FixedTokenBucketThrottleManager is a ThrottleManager backed by a fixed-size token bucket: retries take tokens, successes return them (capped at MaxCapacity). Retries are denied while the bucket lacks ThrottleCost tokens.
+FixedTokenBucketThrottleManager is a ThrottleManager backed by a fixed-size token bucket: retries take tokens, successes return them (capped at MaxCapacity), and time refills them. Retries are denied while the bucket lacks ThrottleCost tokens.
 
 ### func NewFixedTokenBucketThrottle
 
